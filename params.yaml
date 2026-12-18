@@ -1,0 +1,66 @@
+# Единствен източник на настройки за целия pipeline.
+# Всяка стойност оттук се логва в MLflow като параметър → всеки run е възпроизводим.
+
+data:
+  source: auto            # auto = Open-Meteo, при грешка → synthetic; open-meteo; synthetic
+  start: "2015-01-01"
+  end: null               # null = днес минус lag_days (архивът на Open-Meteo изостава ~5 дни)
+  lag_days: 6
+  path: data/raw/weather_daily.csv
+  synthetic:              # само за source=synthetic: изкуствено затопляне → демо на drift
+    warming: 0.0          # °C
+    drift_from: null      # дата, от която започва затоплянето
+  cities:                 # град: [ширина, дължина]
+    Sofia: [42.70, 23.32]
+    Plovdiv: [42.15, 24.75]
+    Varna: [43.21, 27.92]
+    Burgas: [42.50, 27.47]
+    Ruse: [43.85, 25.97]
+    Pleven: [43.42, 24.62]
+    Stara Zagora: [42.43, 25.63]
+    Blagoevgrad: [42.02, 23.10]
+
+features:
+  rain_mm: 1.0            # ДОПУСКАНЕ (както в ноутбука): „вали“ = поне 1 mm за денонощието
+
+train:
+  # Тегла по „свежест“: ред на възраст N дни тежи 0.5^(N / half_life). Новите данни тежат повече →
+  # моделът се адаптира по-бързо към промени (drift). null = всички дни тежат еднакво.
+  recency_half_life_days: 730
+
+split:
+  test_days: 90           # последните N дни = holdout за сравнение champion vs challenger (НЕ влизат в обучението)
+
+mlflow:
+  experiment: weather-bg
+  tracking_uri: sqlite:///mlflow.db   # пренаписва се от env MLFLOW_TRACKING_URI
+
+tasks:                    # всяка задача = отделен регистриран модел
+  rain:
+    registered_model: weather-rain
+    type: classification
+    target: y_rain
+    primary_metric: roc_auc
+    greater_is_better: true
+    min_improvement: 0.002     # challenger трябва да е по-добър поне с толкова
+    quality_gate: 0.70         # минимален ROC-AUC, иначе не се промотира изобщо
+    params: {learning_rate: 0.05, max_iter: 300, max_leaf_nodes: 31, min_samples_leaf: 50, l2_regularization: 0.1}
+  tmax:
+    registered_model: weather-tmax
+    type: regression
+    target: y_tmax
+    primary_metric: mae
+    greater_is_better: false
+    min_improvement: 0.02      # °C
+    quality_gate: 3.0          # максимален MAE, °C
+    params: {learning_rate: 0.05, max_iter: 400, max_leaf_nodes: 31, min_samples_leaf: 20, l2_regularization: 0.0}
+
+drift:
+  window_days: 30         # „текущи“ данни = последните N дни
+  psi_threshold: 0.2      # PSI > 0.2 → признакът е дрейфнал
+  max_drifted_share: 0.2  # ако > 20% от признаците са дрейфнали → преобучение
+  max_metric_drop: 0.15   # относителен спад на качеството на champion (30 дни са шумни → не слагай твърде нисък праг)
+  max_model_age_days: 30  # по-стар champion → преобучение по график
+  min_labeled_rows: 100
+
+seed: 42

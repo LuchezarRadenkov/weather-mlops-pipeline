@@ -1,0 +1,81 @@
+# Автоматично преобучение по график.
+# Pipeline-ът сам решава дали да обучава (drift / спад в качеството / стар модел) и дали новият
+# модел да стане champion. Ако данните не минат валидация, job-ът пада → GitHub ти праща имейл.
+name: Scheduled retrain
+
+on:
+  schedule:
+    - cron: "0 5 * * 1,4"      # понеделник и четвъртък, 05:00 UTC (07:00 българско зимно време)
+  workflow_dispatch:           # ръчно пускане от таба Actions
+    inputs:
+      force:
+        description: "Преобучи без значение от drift проверката"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: retrain               # никога два retrain-а едновременно (биха се сбили в registry-то)
+  cancel-in-progress: false
+
+jobs:
+  retrain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # По избор: отдалечен MLflow сървър (напр. DagsHub). Ако secret-ът липсва → локален sqlite + cache.
+      MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+      MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_TRACKING_USERNAME }}
+      MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
+      MLFLOW_DISABLE_AGENT_HINT: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+
+      # Без отдалечен сървър MLflow състоянието (registry + артефакти) живее в cache между run-овете.
+      # Cache, който не е ползван 7 дни, се трие → затова графикът е 2 пъти седмично.
+      - name: Restore MLflow state
+        if: env.MLFLOW_TRACKING_URI == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            mlflow.db
+            mlruns
+          key: mlflow-state-${{ github.run_id }}
+          restore-keys: mlflow-state-
+
+      - name: Run pipeline
+        run: python -m weather_mlops run --source open-meteo ${{ inputs.force && '--force' || '' }}
+
+      - name: Save MLflow state
+        if: success() && env.MLFLOW_TRACKING_URI == ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            mlflow.db
+            mlruns
+          key: mlflow-state-${{ github.run_id }}
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "## Model registry" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          python -m weather_mlops status >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reports-${{ github.run_id }}
+          path: |
+            reports/
+            mlflow.db
+            mlruns/
+          retention-days: 30
