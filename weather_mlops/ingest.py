@@ -15,6 +15,9 @@ import pandas as pd
 import requests
 
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
+CALLS_PER_MINUTE = 540      # безплатният лимит е 600/мин; оставяме малък запас
+MAX_ATTEMPTS = 4
+RETRY_WAIT_S = 65           # лимитът се нулира след минута
 DAILY_VARS = {
     "temperature_2m_max": "tmax", "temperature_2m_min": "tmin", "temperature_2m_mean": "tmean",
     "precipitation_sum": "precip", "wind_speed_10m_max": "wind_max",
@@ -30,17 +33,49 @@ def resolve_dates(cfg: dict) -> tuple[str, str]:
     return cfg["start"], end
 
 
-def fetch_open_meteo(cities: dict, start: str, end: str, pause: float = 1.0) -> pd.DataFrame:
+def _call_weight(start: str, end: str) -> float:
+    """Колко „обаждания“ струва една заявка: Open-Meteo брои на всеки 2 седмици и на всеки 10 променливи."""
+    days = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+    return max(1.0, days / 14) * max(1.0, len(DAILY_VARS) / 10)
+
+
+def _get_with_retry(query: dict) -> dict:
+    """GET с повторен опит при временни грешки (429, 5xx, прекъсната връзка)."""
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            r = requests.get(ARCHIVE_URL, timeout=120, params=query)
+        except (requests.ConnectionError, requests.Timeout) as e:
+            if attempt == MAX_ATTEMPTS:
+                raise
+            problem = type(e).__name__
+        else:
+            if r.ok:
+                return r.json()
+            problem = f"HTTP {r.status_code}: {r.text[:200]}"
+            # при изчерпан часов/дневен лимит чакането от минута не помага
+            long_limit = r.status_code == 429 and any(w in r.text.lower() for w in ("hourly", "daily"))
+            temporary = r.status_code == 429 or r.status_code >= 500
+            if attempt == MAX_ATTEMPTS or long_limit or not temporary:
+                raise requests.HTTPError(f"Open-Meteo {problem}", response=r)
+        print(f"Open-Meteo: {problem}. Опит {attempt}/{MAX_ATTEMPTS}, чакам {RETRY_WAIT_S} s")
+        time.sleep(RETRY_WAIT_S)
+    raise AssertionError("unreachable")
+
+
+def fetch_open_meteo(cities: dict, start: str, end: str) -> pd.DataFrame:
+    # ~12 години за един град струват ~312 обаждания → без пауза третият град удря лимита от 600/мин
+    pause = 60 * _call_weight(start, end) / CALLS_PER_MINUTE
     frames = []
-    for city, (lat, lon) in cities.items():
-        r = requests.get(ARCHIVE_URL, timeout=120, params=dict(
+    for i, (city, (lat, lon)) in enumerate(cities.items()):
+        if i:
+            time.sleep(pause)
+        print(f"Open-Meteo: {city} ({i + 1}/{len(cities)})", flush=True)
+        payload = _get_with_retry(dict(
             latitude=lat, longitude=lon, start_date=start, end_date=end,
             daily=",".join(DAILY_VARS), timezone="Europe/Sofia"))
-        r.raise_for_status()
-        d = pd.DataFrame(r.json()["daily"]).rename(columns={"time": "date", **DAILY_VARS})
+        d = pd.DataFrame(payload["daily"]).rename(columns={"time": "date", **DAILY_VARS})
         d.insert(1, "city", city)
         frames.append(d)
-        time.sleep(pause)  # учтивост към безплатното API
     df = pd.concat(frames, ignore_index=True)
     df["date"] = pd.to_datetime(df["date"])
     return df[RAW_COLUMNS]
